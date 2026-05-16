@@ -85,8 +85,8 @@ export class QueryConstruct extends Construct {
       role: props.lambdaRole,
       entry: path.join(__dirname, '../../lambdas/query/index.ts'),
       handler: 'handler',
-      timeout: cdk.Duration.seconds(30),
-      memorySize: 512,
+      timeout: cdk.Duration.seconds(60),
+      memorySize: 1024,
       bundling: {
         minify: false,
         sourceMap: true,
@@ -102,6 +102,8 @@ export class QueryConstruct extends Construct {
         LLM_MODEL_ID: llmModelId,
         TOP_K: String(topK),
         AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1',
+        MAX_AGENT_ITERATIONS: '6',
+        INCLUDE_TRACE: 'false',
       },
     });
 

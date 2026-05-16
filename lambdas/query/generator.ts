@@ -1,3 +1,4 @@
+// DEPRECATED: replaced by agent.ts + tools.ts. Will be removed after stabilization.
 import {
   BedrockRuntimeClient,
   ConverseCommand,

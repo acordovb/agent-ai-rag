@@ -4,6 +4,8 @@ A production-ready Retrieval-Augmented Generation (RAG) system built on AWS usin
 
 ## Architecture
 
+### Query flow — Agentic RAG (Level 1)
+
 ```
 ┌─────────────────┐
 │  Usuario / App  │
@@ -15,27 +17,30 @@ A production-ready Retrieval-Augmented Generation (RAG) system built on AWS usin
 └────────┬────────────┘
          │
          ▼
-┌─────────────────────┐         ┌──────────────────────┐
-│  Lambda: Query      │────────▶│  Bedrock: Titan v2   │
-│                     │  embed  │  (Embeddings)        │
-└────────┬────────────┘         └──────────────────────┘
-         │ vector
-         ▼
-┌─────────────────────┐
-│  OpenSearch         │  kNN top-K
-│  Serverless         │──────────┐
-│  (VECTORSEARCH)     │          │
-└─────────────────────┘          │
-                                  ▼
-┌─────────────────────┐         ┌──────────────────────┐
-│  Lambda: Query      │────────▶│  Bedrock: Claude     │
-│  (prompt + context) │         │  (Answer generation) │
-└────────┬────────────┘         └──────────────────────┘
-         │ {"answer": "...", "sources": [...]}
+┌─────────────────────────────────────────────────────────┐
+│  Lambda: Query — ReAct Agent loop                       │
+│                                                         │
+│  for i in 0..MAX_ITERATIONS (default 6):               │
+│    ┌──────────────────────────────────────────────────┐ │
+│    │  Bedrock Converse API — amazon.nova-pro-v1:0    │ │
+│    │  tools: search_knowledge_base,                  │ │
+│    │         list_available_sources,                 │ │
+│    │         get_document_metadata                   │ │
+│    └──────────────┬───────────────────────────────────┘ │
+│                   │ stopReason                           │
+│         ┌─────────┴──────────┐                          │
+│      end_turn           tool_use                        │
+│         │                    │                          │
+│    return answer      execute tool(s) ──▶ OpenSearch    │
+│                              │            Serverless    │
+│                        push results                     │
+│                        next iteration                   │
+└────────────────────┬────────────────────────────────────┘
+         │ {"answer": "...", "sources": [...], "trace"?: [...]}
          ▼
       Usuario
 
-─── Ingestion flow (triggered by S3 upload) ───
+─── Ingestion flow (triggered by S3 upload) ───────────
 
 ┌─────────────────┐
 │  S3: documents  │  (.md, .pdf)
@@ -45,7 +50,7 @@ A production-ready Retrieval-Augmented Generation (RAG) system built on AWS usin
 ┌─────────────────────┐
 │  Lambda: Ingest     │── parse ──▶ markdown / pdf parser
 │                     │── chunk ──▶ recursive character splitter
-└────────┬────────────┘── embed ──▶ Bedrock Titan v2
+└────────┬────────────┘── embed ──▶ Bedrock Titan Text Embeddings v2
          │
          ▼
 ┌─────────────────────┐
@@ -60,8 +65,8 @@ A production-ready Retrieval-Augmented Generation (RAG) system built on AWS usin
 |---------|---------|
 | **S3** | Stores source documents (Markdown, PDFs) |
 | **Lambda (Ingest)** | Parses, chunks, embeds, and indexes documents |
-| **Lambda (Query)** | Embeds questions, retrieves chunks, generates answers |
-| **Amazon Bedrock** | Embeddings: Titan Text Embeddings v2; Generation: Claude Sonnet |
+| **Lambda (Query)** | ReAct agent loop: decides when/what to search, generates answer |
+| **Amazon Bedrock** | Embeddings: `amazon.titan-embed-text-v2:0`; Generation: `amazon.nova-pro-v1:0` |
 | **OpenSearch Serverless** | Vector database (VECTORSEARCH collection) |
 | **HTTP API Gateway** | Public endpoint for POST /query requests |
 | **CloudWatch** | Structured JSON logs from both Lambdas |
@@ -70,24 +75,28 @@ A production-ready Retrieval-Augmented Generation (RAG) system built on AWS usin
 ## Prerequisites
 
 1. **AWS CLI** configured with appropriate credentials:
+
    ```bash
    aws configure
    # or use AWS SSO: aws sso login --profile your-profile
    ```
 
 2. **Node.js 20+** and **npm**:
+
    ```bash
    node --version  # v20.x or higher
    npm --version
    ```
 
 3. **AWS CDK v2** installed globally:
+
    ```bash
    npm install -g aws-cdk
    cdk --version  # 2.x.x
    ```
 
 4. **CDK bootstrapped** in your target account/region (one-time setup):
+
    ```bash
    cdk bootstrap aws://YOUR_ACCOUNT_ID/YOUR_REGION
    # Example:
@@ -96,9 +105,9 @@ A production-ready Retrieval-Augmented Generation (RAG) system built on AWS usin
 
 5. **Amazon Bedrock model access enabled** (one-time per account/region):
    - Go to AWS Console → Amazon Bedrock → Model access
-   - Enable: **Amazon Titan Text Embeddings V2**
-   - Enable: **Anthropic Claude Sonnet** (or the version in use)
-   - Approval is instant for most models
+   - Enable: **Amazon Titan Text Embeddings V2** (`amazon.titan-embed-text-v2:0`)
+   - Enable: **Amazon Nova Pro** (`amazon.nova-pro-v1:0`)
+   - Both are available by default — no Marketplace subscription or use-case form required
 
 ## Installation
 
@@ -123,6 +132,7 @@ cdk deploy RagCdkStack/QueryStack
 The first full deployment takes 10-15 minutes (OpenSearch Serverless collection creation is slow).
 
 After deployment, note the outputs:
+
 ```
 RagCdkStack.DocumentsBucketName = rag-documents-123456789012-us-east-1
 RagCdkStack.QueryApiUrl         = https://xxxx.execute-api.us-east-1.amazonaws.com
@@ -149,6 +159,7 @@ aws s3 cp ./pdfs/ s3://rag-documents-ACCOUNT-REGION/ --recursive --include "*.pd
 ```
 
 The S3 upload automatically triggers the ingest Lambda. Each file is:
+
 1. Downloaded from S3
 2. Parsed (text extracted from Markdown or PDF)
 3. Split into overlapping chunks (default: 800 chars, 100 char overlap)
@@ -158,11 +169,13 @@ The S3 upload automatically triggers the ingest Lambda. Each file is:
 ### 3. Verify ingestion
 
 Check CloudWatch Logs for the `rag-ingest` Lambda:
+
 ```bash
 aws logs tail /aws/lambda/rag-ingest --follow
 ```
 
 You should see structured JSON logs with:
+
 - `"message": "Parsed markdown document"` or `"Parsed PDF document"`
 - `"message": "Chunked document"` with `chunkCount`
 - `"message": "Finished indexing document"` with `indexed` and `failed` counts
@@ -197,10 +210,29 @@ curl -X POST "${API_URL}/query" \
 
 ```json
 {
-  "answer": "Based on the documents provided, the main topics covered are...\n\n[Fuente: guide.md]\n[Fuente: report.pdf, página 3]",
+  "answer": "ARKHO cumple un rol de aliado estratégico clave en la adopción de AWS en Chile, acelerando la implementación de inteligencia artificial y la competitividad empresarial.\n\nFuentes:\n- ARKHO y la llegada de AWS a Chile.pdf",
   "sources": [
-    { "source": "guide.md" },
-    { "source": "report.pdf", "page": 3 }
+    "ARKHO y la llegada de AWS a Chile.pdf",
+    "Chile en la era de la nube soberana.pdf"
+  ]
+}
+```
+
+### With agent trace enabled
+
+Set `INCLUDE_TRACE=true` in the Lambda environment (useful for debugging):
+
+```json
+{
+  "answer": "Los documentos indexados son: ...",
+  "sources": [],
+  "trace": [
+    {
+      "tool": "list_available_sources",
+      "input": {},
+      "durationMs": 312,
+      "ok": true
+    }
   ]
 }
 ```
@@ -222,21 +254,36 @@ curl -X POST "${API_URL}/query" \
 2. URL: `https://xxxx.execute-api.us-east-1.amazonaws.com/query`
 3. Headers: `Content-Type: application/json`
 4. Body (raw JSON):
+
    ```json
    { "question": "Your question here" }
    ```
 
 ## Environment Variables
 
+**Ingest Lambda:**
+
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OPENSEARCH_ENDPOINT` | (required) | AOSS collection endpoint |
 | `OPENSEARCH_INDEX` | `rag-docs` | OpenSearch index name |
 | `EMBEDDING_MODEL_ID` | `amazon.titan-embed-text-v2:0` | Bedrock embedding model |
-| `LLM_MODEL_ID` | `anthropic.claude-sonnet-4-5-20250929-v1:0` | Bedrock LLM model |
 | `CHUNK_SIZE` | `800` | Max characters per chunk |
 | `CHUNK_OVERLAP` | `100` | Overlap characters between chunks |
-| `TOP_K` | `5` | Number of chunks to retrieve |
+
+**Query Lambda:**
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OPENSEARCH_ENDPOINT` | (required) | AOSS collection endpoint |
+| `OPENSEARCH_INDEX` | `rag-docs` | OpenSearch index name |
+| `EMBEDDING_MODEL_ID` | `amazon.titan-embed-text-v2:0` | Must match ingest model |
+| `LLM_MODEL_ID` | `amazon.nova-pro-v1:0` | Bedrock LLM for the agent |
+| `TOP_K` | `5` | Default chunks per search (agent may override) |
+| `MAX_AGENT_ITERATIONS` | `6` | ReAct loop cap |
+| `INCLUDE_TRACE` | `false` | Set `true` to expose tool call trace in HTTP response |
+
+> To switch to a Claude model (after enabling it in Bedrock console), update `LLM_MODEL_ID` — no code changes needed. The agent uses the Converse API, which is model-agnostic.
 
 ## Running Tests
 
@@ -248,9 +295,15 @@ npm test
 npm run test -- --watch
 ```
 
-Tests cover:
-- `chunker.test.ts`: Text splitting logic (single chunk, multi-chunk, overlap, edge cases)
-- `prompt-builder.test.ts`: User prompt construction (context blocks, source citations, question placement)
+Tests cover (49 tests across 5 suites):
+
+| Suite | What it tests |
+|-------|--------------|
+| `chunker.test.ts` | Text splitting: single chunk, multi-chunk, overlap, edge cases |
+| `prompt-builder.test.ts` | User prompt construction (deprecated generator) |
+| `query/tools.test.ts` | `executeTool` dispatcher: routing, `top_k` clamping, unknown tool error |
+| `query/agent.test.ts` | ReAct loop: `end_turn`, `tool_use` cycle, `MAX_ITERATIONS` cap, tool error propagation |
+| `query/retriever.test.ts` | `searchKnowledgeBase`, `listSources`, `getMetadata` with OpenSearch mocks |
 
 ## Destroy / Cleanup
 
@@ -278,19 +331,20 @@ Costs depend on usage. Below are rough estimates for light development use (us-e
 
 | Model | Pricing |
 |-------|---------|
-| Titan Embeddings v2 | $0.00002 / 1K tokens (input) |
-| Claude Sonnet | ~$0.003 / 1K input tokens, ~$0.015 / 1K output tokens |
+| Titan Text Embeddings v2 | $0.00002 / 1K tokens (input) |
+| Amazon Nova Pro | ~$0.0008 / 1K input tokens, ~$0.0032 / 1K output tokens |
 
-For 1,000 queries/day with 5 chunks of 800 chars each:
-- Embedding calls: ~$0.01/day
-- Claude generation: ~$0.30/day
+For 1,000 queries/day with the agentic loop (avg 2 iterations, 5 chunks each):
+
+- Embedding calls (question + any re-queries): ~$0.01/day
+- Nova Pro generation (2× Converse calls/query): ~$0.05/day
 
 ### Lambda + API Gateway
 
 | Item | Cost |
 |------|------|
 | 1M Lambda requests | $0.20 |
-| Compute (512 MB, 30s avg) | ~$1.00/million invocations |
+| Compute (1024 MB, 15s avg — agentic) | ~$2.50/million invocations |
 | HTTP API Gateway | $1.00/million calls |
 
 ### Total estimate
@@ -298,8 +352,8 @@ For 1,000 queries/day with 5 chunks of 800 chars each:
 | Scenario | Monthly Cost |
 |----------|-------------|
 | Development (minimal traffic) | ~$350/month (dominated by AOSS) |
-| Production (1K queries/day) | ~$360-370/month |
-| Using pgvector instead | ~$20-50/month |
+| Production (1K queries/day) | ~$355/month (Nova Pro ~6× cheaper than Claude Sonnet) |
+| Using pgvector instead of AOSS | ~$10-20/month |
 
 ## Troubleshooting
 
@@ -312,20 +366,31 @@ cdk bootstrap aws://ACCOUNT_ID/REGION
 ### Lambda: "Required environment variable OPENSEARCH_ENDPOINT is not set"
 
 The OpenSearch collection endpoint is injected during CDK deploy. Ensure:
+
 1. VectorStoreStack deployed successfully
 2. IngestStack/QueryStack reference the output correctly
 3. Re-deploy: `cdk deploy --all`
 
 ### Lambda: "AccessDeniedException" calling Bedrock
 
-Enable the models in the AWS Console:
+Two possible causes:
+
+**a) Models not enabled in console:**
+
 1. Go to Bedrock → Model access → Manage model access
-2. Enable Titan Text Embeddings V2 and Claude Sonnet
-3. Click "Save changes" (takes 1-2 minutes)
+2. Enable **Titan Text Embeddings V2** and **Amazon Nova Pro**
+3. Click "Save changes" (instant for Amazon models)
+
+**b) Cross-region inference profile (Claude models only):**
+The IAM policy must include both the `inference-profile` ARN and the underlying `foundation-model` ARN. The `bedrockModelArns()` helper in `lib/constructs/bedrock-policy.ts` handles this automatically.
+
+**c) Anthropic use case form not submitted:**
+All Anthropic/Claude models require completing a use-case form in the Bedrock console before use. Amazon Nova models do not have this requirement.
 
 ### Lambda: OpenSearch "security_exception" (403)
 
 The data access policy in VectorStoreStack grants access to the Lambda IAM role ARNs. If you change role names or re-create roles, re-deploy:
+
 ```bash
 cdk deploy RagCdkStack/VectorStoreStack
 ```
@@ -337,6 +402,7 @@ This is expected and handled gracefully. The ingest Lambda tries to create the i
 ### Ingest Lambda: PDF parsing fails
 
 Ensure the PDF is not password-protected or corrupted. Test with:
+
 ```bash
 aws lambda invoke \
   --function-name rag-ingest \
@@ -347,12 +413,19 @@ cat response.json
 
 Check CloudWatch logs for detailed error messages.
 
-### Query returns "No tengo información suficiente..."
+### Query returns "No tengo esa información en los documentos indexados"
 
-This means the question has no matching content in OpenSearch. Either:
+The agent searched and found nothing relevant. Either:
+
 1. Documents haven't been ingested yet — check CloudWatch logs for `rag-ingest`
-2. The question is phrased very differently from the document content — try rephrasing
+2. Enable trace (`INCLUDE_TRACE=true`) to see which tool calls were made and what they returned
 3. The OpenSearch index is empty — verify with the count query above
+
+### Agent seems slow or iterates too many times
+
+- Check CloudWatch logs for `agent_iteration` entries — if avg > 3, the system prompt may need tuning
+- Reduce `MAX_AGENT_ITERATIONS` to 4 for faster responses
+- Switch to `amazon.nova-lite-v1:0` for lower latency (validate quality first)
 
 ### High latency on first query
 
@@ -380,15 +453,23 @@ rag-cdk/
 │   │   │   ├── markdown.ts     # Markdown → plain text
 │   │   │   └── pdf.ts          # PDF → text + page count
 │   │   ├── chunker.ts          # Recursive character splitter with overlap
-│   │   ├── embedder.ts         # Bedrock Titan/Cohere embedding
+│   │   ├── embedder.ts         # Bedrock Titan embedding
 │   │   └── indexer.ts          # OpenSearch AOSS index management
 │   └── query/
-│       ├── index.ts            # Handler: embed → retrieve → generate
-│       ├── retriever.ts        # OpenSearch kNN vector search
-│       └── generator.ts        # Claude prompt builder + Bedrock invocation
+│       ├── index.ts            # Handler: validates input, calls runAgent
+│       ├── agent.ts            # ReAct loop over Bedrock Converse API
+│       ├── tools.ts            # TOOL_CONFIG + executeTool dispatcher
+│       ├── prompt.ts           # Agent system prompt
+│       ├── types.ts            # AgentResult, ToolTrace interfaces
+│       ├── retriever.ts        # searchKnowledgeBase, listSources, getMetadata
+│       └── generator.ts        # DEPRECATED — replaced by agent.ts
 ├── test/
 │   ├── chunker.test.ts         # Unit tests for chunkText
-│   └── prompt-builder.test.ts  # Unit tests for buildUserPrompt
+│   ├── prompt-builder.test.ts  # Unit tests for buildUserPrompt
+│   └── query/
+│       ├── agent.test.ts       # ReAct loop unit tests
+│       ├── tools.test.ts       # Tool dispatcher unit tests
+│       └── retriever.test.ts   # Retriever function unit tests
 ├── cdk.json
 ├── package.json
 ├── tsconfig.json
